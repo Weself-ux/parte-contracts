@@ -614,6 +614,97 @@ contract GroupVaultTest is Test {
         assertEq(usdc.balanceOf(address(vault)), vault.accruedFees(), "residue left behind");
     }
 
+/*//////////////////////////////////////////////////////////
+                        SOLVENCY TELEMETRY
+    //////////////////////////////////////////////////////////*/
+
+    function test_Solvency_OpenPoolIsExactlySolvent() public {
+        _seedUnequalPool();
+
+        assertEq(vault.solvencyGap(), 0);
+        assertTrue(vault.isSolvent());
+        assertEq(vault.surplus(), 0, "open pool cannot be in surplus");
+        assertEq(vault.poolBalance(), usd(1000));
+    }
+
+    function test_Solvency_HoldsAfterSpending() public {
+        _seedUnequalPool();
+
+        vm.prank(admin);
+        vault.spend(merchant, usd(800), bytes32(0));
+
+        assertEq(vault.solvencyGap(), 0);
+        assertEq(vault.poolBalance(), usd(200));
+    }
+
+    /// @notice The core guarantee: at close, the vault holds enough to pay
+    ///         every depositor their full pro-rata share plus accrued fees.
+    function test_Solvency_ClosedVaultCoversEveryRefund() public {
+        _seedUnequalPool();
+        vm.prank(admin);
+        vault.spend(merchant, usd(800), bytes32(0));
+        _closeNow();
+
+        assertEq(vault.outstandingRefunds(), usd(200));
+        assertEq(vault.totalObligations(), usd(200) + usd(2));
+        assertEq(vault.solvencyGap(), 0);
+        assertTrue(vault.isSolvent());
+    }
+
+    function test_Solvency_ObligationsFallAsRefundsAreClaimed() public {
+        _seedUnequalPool();
+        _closeNow();
+
+        assertEq(vault.outstandingRefunds(), usd(1000));
+
+        vm.prank(alice);
+        vault.claimRefund(); // 50%
+
+        assertEq(vault.outstandingRefunds(), usd(500));
+        assertEq(vault.solvencyGap(), 0, "went insolvent mid-claim");
+    }
+
+    /// @notice A failed push moves the obligation from refunds to claimable.
+    ///         It must be counted exactly once, never twice.
+    function test_Solvency_ClaimableCountedOnceNotTwice() public {
+        _seedUnequalPool();
+        _closeNow();
+
+        usdc.setBlocked(carol, true);
+        vm.prank(admin);
+        vault.pushRefund(carol);
+
+        assertEq(vault.outstandingClaimable(), usd(100));
+        assertEq(vault.outstandingRefunds(), usd(900), "carol still counted as unrefunded");
+        assertEq(vault.totalObligations(), usd(1000));
+        assertEq(vault.solvencyGap(), 0);
+    }
+
+    /// @notice Surplus after every refund settles equals exactly the dust that
+    ///         sweepDust() transfers. Proves the two agree.
+    function test_Solvency_SurplusEqualsSweptDust() public {
+        _deposit(alice, 333_333);
+        _deposit(bob, 333_333);
+        _deposit(carol, 333_334);
+
+        vm.prank(admin);
+        vault.spend(merchant, 1, bytes32(0));
+        _closeNow();
+
+        vm.prank(alice);
+        vault.claimRefund();
+        vm.prank(bob);
+        vault.claimRefund();
+        vm.prank(carol);
+        vault.claimRefund();
+
+        uint256 predicted = vault.surplus();
+        uint256 treasuryBefore = usdc.balanceOf(treasury);
+        vault.sweepDust();
+
+        assertEq(usdc.balanceOf(treasury) - treasuryBefore, predicted, "surplus disagrees with sweep");
+    }
+    
     /*//////////////////////////////////////////////////////////
                           PROTOCOL FEES
     //////////////////////////////////////////////////////////*/

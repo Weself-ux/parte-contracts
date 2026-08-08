@@ -579,6 +579,73 @@ contract GroupVault is ReentrancyGuard {
         return (contributions[depositor] * refundSnapshot) / totalContributed;
     }
 
+/*//////////////////////////////////////////////////////////
+                        SOLVENCY TELEMETRY
+    //////////////////////////////////////////////////////////*/
+    //
+    // Off-chain monitoring only. These loop over contributors, so they are not
+    // gas-safe for on-chain callers — never call them from a state-changing
+    // function. solvencyGap() must read zero before any demo and at all times
+    // in production; a non-zero value means the vault cannot honour what it
+    // owes, which for a non-custodial contract should be impossible.
+
+    /// @notice Spendable balance — everything except accrued protocol fees.
+    function poolBalance() public view returns (uint256) {
+        return usdc.balanceOf(address(this)) - accruedFees;
+    }
+
+    /// @notice Sum of pro-rata refunds not yet consumed. Zero before close.
+    /// @dev    ROUNDS DOWN per depositor, matching _consumeRefund exactly, so
+    ///         this can never understate what the vault must pay.
+    function outstandingRefunds() public view returns (uint256 total) {
+        if (!closed || totalContributed == 0) return 0;
+        for (uint256 i = 0; i < contributors.length; ++i) {
+            address c = contributors[i];
+            if (!refundClaimed[c]) {
+                total += (contributions[c] * refundSnapshot) / totalContributed;
+            }
+        }
+    }
+
+    /// @notice Sum of balances credited by failed pushes.
+    /// @dev    Disjoint from outstandingRefunds by construction: claimable is
+    ///         only ever written in _payOrCredit, which runs after
+    ///         _consumeRefund has already set refundClaimed. No double count.
+    function outstandingClaimable() public view returns (uint256 total) {
+        for (uint256 i = 0; i < contributors.length; ++i) {
+            total += claimable[contributors[i]];
+        }
+    }
+
+    /// @notice Everything the vault owes anyone right now.
+    /// @dev    Before close, every unit held is owed — unspent funds belong to
+    ///         contributors pro-rata and the rest is fees. Obligations equal
+    ///         the full balance by definition, so an open pool is always
+    ///         exactly solvent and never in surplus.
+    function totalObligations() public view returns (uint256) {
+        if (!closed) return usdc.balanceOf(address(this));
+        return accruedFees + outstandingRefunds() + outstandingClaimable();
+    }
+
+    /// @notice Shortfall between what is owed and what is held. MUST be zero.
+    function solvencyGap() external view returns (uint256) {
+        uint256 owed = totalObligations();
+        uint256 held = usdc.balanceOf(address(this));
+        return owed > held ? owed - held : 0;
+    }
+
+    function isSolvent() external view returns (bool) {
+        return totalObligations() <= usdc.balanceOf(address(this));
+    }
+
+    /// @notice Held minus owed. After every refund settles this is the rounding
+    ///         dust, and it equals exactly what sweepDust() will transfer.
+    function surplus() external view returns (uint256) {
+        uint256 held = usdc.balanceOf(address(this));
+        uint256 owed = totalObligations();
+        return held > owed ? held - owed : 0;
+    }
+    
     function contributorCount() external view returns (uint256) {
         return contributors.length;
     }

@@ -4,6 +4,7 @@ pragma solidity 0.8.26;
 import {Test, console2} from "forge-std/Test.sol";
 import {GroupVault, GroupVaultFactory} from "../src/GroupVault.sol";
 import {MockUSDC} from "./mocks/MockUSDC.sol";
+import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 
 /**
  * GroupVault test suite.
@@ -54,12 +55,37 @@ contract GroupVaultTest is Test {
         address[] memory approvers = new address[](1);
         approvers[0] = bob; // admin + bob = 2 approvers
 
-        vault = GroupVault(factory.createVault(keccak256("trip-1"), admin, endDate, approvers));
+        vault = _makeVault("trip-1", admin, endDate, approvers);
 
         usdc.mint(alice, usd(10_000));
         usdc.mint(bob, usd(10_000));
         usdc.mint(carol, usd(10_000));
         usdc.mint(dave, usd(10_000));
+    }
+
+    /// @dev Runs the real v2 path: derive groupId from a weselfId seed, bind the
+    ///      terms, deploy. Returns the vault. Each seed string is its own creator.
+    function _makeVault(string memory seed, address vaultAdmin, uint256 end, address[] memory approvers)
+        internal
+        returns (GroupVault v)
+    {
+        bytes32 weselfId = keccak256(bytes(seed));
+        (, bytes32 id) = factory.bindNextGroup(weselfId, vaultAdmin, end, approvers);
+        v = GroupVault(factory.ensureVault(id));
+    }
+
+    /// @dev Same, but exposes groupId and id for tests that predict addresses.
+    function _makeVaultIds(string memory seed, address vaultAdmin, uint256 end, address[] memory approvers)
+        internal
+        returns (GroupVault v, bytes32 groupId, bytes32 id)
+    {
+        bytes32 weselfId = keccak256(bytes(seed));
+        uint256 seq = factory.groupSeqOf(weselfId);
+        groupId = factory.computeGroupId(weselfId, seq);
+        id = factory.idFor(groupId, vaultAdmin);
+        (, bytes32 boundId) = factory.bindNextGroup(weselfId, vaultAdmin, end, approvers);
+        require(boundId == id, "id mismatch");
+        v = GroupVault(factory.ensureVault(id));
     }
 
     function _deposit(address who, uint256 amount) internal {
@@ -168,6 +194,51 @@ contract GroupVaultTest is Test {
         assertEq(vault.contributions(stranger), 0, "relayer must not be credited");
     }
 
+    /// @notice A fee-on-transfer token credits the vault less than requested, so
+    ///         the balance-delta check must reject the deposit rather than record
+    ///         a contribution the vault never received. Standard (approve) path.
+    function test_Deposit_FeeOnTransferReverts() public {
+        usdc.setSkim(true);
+        vm.startPrank(alice);
+        usdc.approve(address(vault), usd(100));
+        vm.expectRevert(GroupVault.DepositMismatch.selector);
+        vault.deposit(usd(100), bytes32(0));
+        vm.stopPrank();
+        usdc.setSkim(false);
+        assertEq(vault.contributions(alice), 0, "no contribution may be recorded on a short deposit");
+    }
+
+    /// @notice Same guard on the EIP-3009 path: if receiveWithAuthorization
+    ///         credits less than `value`, the deposit must revert.
+    function test_DepositWithAuthorization_FeeOnTransferReverts() public {
+        usdc.setSkim(true);
+
+        uint256 value = usd(100);
+        uint256 validAfter = 0;
+        uint256 validBefore = block.timestamp + 1 hours;
+        bytes32 nonce = keccak256("skim-nonce");
+        bytes32 structHash = keccak256(
+            abi.encode(
+                usdc.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(),
+                alice,
+                address(vault),
+                value,
+                validAfter,
+                validBefore,
+                nonce
+            )
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", usdc.DOMAIN_SEPARATOR(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(alicePk, digest);
+
+        vm.prank(stranger);
+        vm.expectRevert(GroupVault.DepositMismatch.selector);
+        vault.depositWithAuthorization(alice, value, validAfter, validBefore, nonce, v, r, s);
+
+        usdc.setSkim(false);
+        assertEq(vault.contributions(alice), 0, "no contribution may be recorded on a short deposit");
+    }
+
     /*//////////////////////////////////////////////////////////
                              SPENDING
     //////////////////////////////////////////////////////////*/
@@ -182,6 +253,44 @@ contract GroupVaultTest is Test {
         assertEq(vault.accruedFees(), usd(2));
         assertEq(usdc.balanceOf(merchant), usd(798));
         assertEq(vault.totalSpent(), usd(800));
+    }
+
+    /// @notice CI GUARD against Circle-Skills / codegen fee tampering. Pins the
+    ///         fee RATE and the fee DESTINATION. A constant-read alone is not
+    ///         enough: fees could route correctly at the right rate but to the
+    ///         wrong treasury. This asserts the rate is 25 bps AND that a freshly
+    ///         bound-and-deployed vault sends fees to the factory's treasury,
+    ///         which must be the Weself-owned address the factory was deployed
+    ///         with — never Circle Technology Services.
+    function test_CI_FeeParametersAndTreasuryWiring() public {
+        // 1. Rate is exactly 25 bps, immutable.
+        assertEq(vault.FEE_BPS(), 25, "FEE_BPS drifted from 25");
+
+        // 2. The factory's treasury is the address we deployed with.
+        assertEq(factory.treasury(), treasury, "factory treasury is not the deploy treasury");
+
+        // 3. A vault created through the real bind -> ensure path inherits that
+        //    exact treasury — the wiring survives the clone.
+        address[] memory none = new address[](0);
+        (, bytes32 id) = factory.bindNextGroup(keccak256("ci-fee"), admin, endDate, none);
+        GroupVault fresh = GroupVault(factory.ensureVault(id));
+        assertEq(fresh.treasury(), treasury, "cloned vault treasury is not the Weself treasury");
+
+        // 4. Fees actually accrue TO that treasury, at 25 bps, end to end.
+        vm.startPrank(alice);
+        usdc.approve(address(fresh), usd(1000));
+        vm.stopPrank();
+        // alice must be an approver-independent depositor; deposit then spend.
+        vm.prank(alice);
+        fresh.deposit(usd(1000), bytes32(0));
+        vm.prank(admin);
+        fresh.spend(merchant, usd(400), bytes32(0));
+        assertEq(fresh.accruedFees(), usd(1), "400 * 25 / 10000 must be exactly 1 USDC");
+
+        uint256 treasuryBefore = usdc.balanceOf(treasury);
+        vm.prank(treasury);
+        fresh.withdrawFees();
+        assertEq(usdc.balanceOf(treasury) - treasuryBefore, usd(1), "fee did not land at the Weself treasury");
     }
 
     function test_Spend_OnlyAdmin() public {
@@ -293,7 +402,7 @@ contract GroupVaultTest is Test {
 
     function test_Extension_SingleApproverBlocked() public {
         address[] memory none = new address[](0);
-        GroupVault solo = GroupVault(factory.createVault(keccak256("solo"), admin, endDate, none));
+        GroupVault solo = _makeVault("solo", admin, endDate, none);
 
         vm.prank(admin);
         vm.expectRevert(GroupVault.NeedsTwoApprovers.selector);
@@ -344,7 +453,7 @@ contract GroupVaultTest is Test {
         address[] memory approvers = new address[](1);
         approvers[0] = bob;
 
-        GroupVault late = GroupVault(factory.createVault(keccak256("late"), admin, lateEnd, approvers));
+        GroupVault late = _makeVault("late", admin, lateEnd, approvers);
 
         // Both extensions, both unanimous.
         vm.prank(admin);
@@ -536,29 +645,6 @@ contract GroupVaultTest is Test {
         vm.prank(alice);
         vm.expectRevert(GroupVault.NothingToClaim.selector);
         vault.withdrawClaimable();
-    }
-
-    /// @notice The Arc escape hatch. A blocklisted address can still SEND a
-    ///         transaction — it just cannot RECEIVE value. Carol stays blocked
-    ///         and still recovers her money via a fresh address. Without this
-    ///         she is permanently separated from her own funds.
-    function test_Blocklist_EscapeHatchToAlternateRecipient() public {
-        _seedUnequalPool();
-        _closeNow();
-
-        usdc.setBlocked(carol, true);
-        vm.prank(admin);
-        vault.pushRefund(carol);
-        assertEq(vault.claimable(carol), usd(100));
-
-        address carolBackup = makeAddr("carolBackup");
-
-        // Still blocked — but she can call, and the funds land elsewhere.
-        vm.prank(carol);
-        vault.withdrawClaimableTo(carolBackup);
-
-        assertEq(usdc.balanceOf(carolBackup), usd(100));
-        assertEq(vault.claimable(carol), 0);
     }
 
     /// @notice Only the owner of a balance can redirect it. Not a theft vector.
@@ -779,20 +865,197 @@ contract GroupVaultTest is Test {
         assertEq(usdc.balanceOf(admin), 0);
     }
 
-    function test_Security_FactoryRejectsDuplicateGroupId() public {
+        function test_Factory_EnsureVaultIsIdempotent() public {
         address[] memory none = new address[](0);
-        vm.expectRevert(GroupVaultFactory.VaultExists.selector);
-        factory.createVault(keccak256("trip-1"), admin, endDate, none);
+        (, bytes32 id) = factory.bindNextGroup(keccak256("dup"), admin, endDate, none);
+        address first = factory.ensureVault(id);
+        address second = factory.ensureVault(id);
+        assertEq(first, second, "ensureVault must return the same vault, not redeploy");
+    }
+
+    function test_Factory_EnsureVaultRevertsForUnboundId() public {
+        vm.expectRevert(GroupVaultFactory.NotBound.selector);
+        factory.ensureVault(keccak256("never-bound"));
     }
 
     function test_Factory_PredictsAddressBeforeDeployment() public {
-        bytes32 groupId = keccak256("future-trip");
-        address predicted = factory.predictVault(groupId);
-
         address[] memory none = new address[](0);
-        address actual = factory.createVault(groupId, admin, endDate, none);
-
+        bytes32 weselfId = keccak256("future-trip");
+        uint256 seq = factory.groupSeqOf(weselfId);
+        bytes32 groupId = factory.computeGroupId(weselfId, seq);
+        bytes32 id = factory.idFor(groupId, admin);
+        address predicted = factory.predictVault(id);
+        (, bytes32 boundId) = factory.bindNextGroup(weselfId, admin, endDate, none);
+        assertEq(boundId, id, "id derivation mismatch");
+        address actual = factory.ensureVault(id);
         assertEq(actual, predicted, "CREATE2 address mismatch");
+    }
+
+    /// @notice The squat is dead. A stranger binding the SAME groupId with
+    ///         themselves as admin lands at a DIFFERENT id and address, so the
+    ///         address the real group shares can only ever be deployed by the
+    ///         real admin. This is the entire reason for the v2 redeploy.
+    function test_Factory_SquatterGetsDifferentAddress() public {
+        address mallory = makeAddr("mallory");
+        bytes32 weselfId = keccak256("victim-trip");
+        uint256 seq = factory.groupSeqOf(weselfId);
+        bytes32 groupId = factory.computeGroupId(weselfId, seq);
+
+                bytes32 honestId = factory.idFor(groupId, admin);
+        bytes32 squatId = factory.idFor(groupId, mallory);
+        assertTrue(honestId != squatId, "same id for different admins - squat still open");
+        address honestAddr = factory.predictVault(honestId);
+        address squatAddr = factory.predictVault(squatId);
+        assertTrue(honestAddr != squatAddr, "same address for different admins - squat still open");
+    }
+
+    /// @notice isSoleOwner is the on-chain enforcement of "no standing rule may
+    ///         ever fund a multi-party pool." A GroupVault is multi-party by
+    ///         definition, so it must be false for EVERYONE, always — including
+    ///         the admin, a stranger, the zero address, and an unbound id.
+    function test_Factory_IsSoleOwnerAlwaysFalse() public {
+        address[] memory none = new address[](0);
+        (, bytes32 id) = factory.bindNextGroup(keccak256("sole"), admin, endDate, none);
+        factory.ensureVault(id);
+
+        assertFalse(factory.isSoleOwner(id, admin), "admin must not read as sole owner");
+        assertFalse(factory.isSoleOwner(id, makeAddr("stranger")), "stranger must not read as sole owner");
+        assertFalse(factory.isSoleOwner(id, address(0)), "zero must not read as sole owner");
+        assertFalse(factory.isSoleOwner(keccak256("never"), admin), "unbound id must not read as sole owner");
+    }
+
+    /// @notice A zero admin is rejected at bind. GroupVault.initialise also
+    ///         rejects it, but catching it at bind means an unbound id never
+    ///         carries a zero admin into ensureVault.
+    function test_Factory_BindRejectsZeroAdmin() public {
+        address[] memory none = new address[](0);
+        vm.expectRevert(GroupVaultFactory.ZeroOwner.selector);
+        factory.bindNextGroup(keccak256("zero"), address(0), endDate, none);
+    }
+
+    /// @notice The per-creator counter advances, so one creator's second group
+    ///         is a distinct groupId and a distinct vault. If the counter ever
+    ///         failed to increment, the second bind would collide with the first.
+    function test_Factory_SequenceAdvancesPerCreator() public {
+        address[] memory none = new address[](0);
+        bytes32 weselfId = keccak256("serial-creator");
+
+        (bytes32 groupId1, bytes32 id1) = factory.bindNextGroup(weselfId, admin, endDate, none);
+        (bytes32 groupId2, bytes32 id2) = factory.bindNextGroup(weselfId, admin, endDate, none);
+
+        assertTrue(groupId1 != groupId2, "second group reused the first groupId");
+        assertTrue(id1 != id2, "second group reused the first id");
+
+        address v1 = factory.ensureVault(id1);
+        address v2 = factory.ensureVault(id2);
+        assertTrue(v1 != v2, "two groups landed at the same vault");
+        assertEq(factory.groupSeqOf(weselfId), 2, "counter did not reach 2 after two binds");
+    }
+
+    /// @notice A squatter who binds and deploys their OWN vault at their own id
+    ///         gains nothing over the honest group: the two vaults are distinct
+    ///         contracts, and the squatter is admin of an empty vault nobody funds.
+    function test_Factory_SquatterVaultCannotTouchHonestVault() public {
+        address[] memory none = new address[](0);
+        address mallory = makeAddr("mallory");
+        bytes32 weselfId = keccak256("contested");
+        uint256 seq = factory.groupSeqOf(weselfId);
+        bytes32 groupId = factory.computeGroupId(weselfId, seq);
+
+        bytes32 honestId = factory.idFor(groupId, admin);
+ 
+        // Both bind and deploy at the same groupId but different admins.
+        factory.bindNextGroup(weselfId, admin, endDate, none);       // seq -> 1
+        address honestVault = factory.ensureVault(honestId);
+
+        // Mallory must recompute against the NEW seq, since the honest bind moved it.
+        uint256 seq2 = factory.groupSeqOf(weselfId);
+        bytes32 groupId2 = factory.computeGroupId(weselfId, seq2);
+        bytes32 squatId2 = factory.idFor(groupId2, mallory);
+        factory.bindNextGroup(weselfId, mallory, endDate, none);     // seq -> 2
+        address squatVault = factory.ensureVault(squatId2);
+
+        assertTrue(honestVault != squatVault, "squatter and honest group share a vault");
+         assertEq(GroupVault(honestVault).admin(), admin, "honest vault admin was overwritten");
+        assertEq(GroupVault(squatVault).admin(), mallory, "squat vault admin wrong");
+    }
+
+    /* ── factory coverage: constructor + interface views ──────────────────── */
+
+    function test_Factory_ConstructorRejectsZeroImplementation() public {
+        vm.expectRevert(GroupVaultFactory.ZeroOwner.selector);
+        new GroupVaultFactory(address(0), address(usdc), treasury, keeper);
+    }
+
+    function test_Factory_ConstructorRejectsZeroUsdc() public {
+        vm.expectRevert(GroupVaultFactory.ZeroOwner.selector);
+        new GroupVaultFactory(address(impl), address(0), treasury, keeper);
+    }
+
+    function test_Factory_ConstructorRejectsZeroTreasury() public {
+        vm.expectRevert(GroupVaultFactory.ZeroOwner.selector);
+        new GroupVaultFactory(address(impl), address(usdc), address(0), keeper);
+    }
+
+    function test_Factory_ConstructorAllowsZeroKeeper() public {
+        GroupVaultFactory f = new GroupVaultFactory(address(impl), address(usdc), treasury, address(0));
+        assertEq(f.keeper(), address(0), "zero keeper must be allowed");
+    }
+
+    function test_Factory_IsDeployedReflectsState() public {
+        address[] memory none = new address[](0);
+        (, bytes32 id) = factory.bindNextGroup(keccak256("deploystate"), admin, endDate, none);
+        assertFalse(factory.isDeployed(id), "must read false before deploy");
+        factory.ensureVault(id);
+        assertTrue(factory.isDeployed(id), "must read true after deploy");
+    }
+
+    function test_Factory_AdminOfReturnsBoundAdmin() public {
+        address[] memory none = new address[](0);
+        assertEq(factory.adminOf(keccak256("unbound")), address(0), "unbound must return zero");
+        (, bytes32 id) = factory.bindNextGroup(keccak256("adminof"), admin, endDate, none);
+        assertEq(factory.adminOf(id), admin, "bound must return the admin");
+    }
+
+    function test_Factory_VaultCountTracksDeployments() public {
+        address[] memory none = new address[](0);
+        uint256 before = factory.vaultCount();
+        (, bytes32 id) = factory.bindNextGroup(keccak256("counted"), admin, endDate, none);
+        factory.ensureVault(id);
+        assertEq(factory.vaultCount(), before + 1, "vaultCount did not advance");
+    }
+
+    /* ── vault coverage: revert + view gaps ───────────────────────────────── */
+
+    function test_Vault_InitialiseRejectsZeroAddress() public {
+        address[] memory none = new address[](0);
+        GroupVault raw = GroupVault(Clones.clone(address(impl)));
+        vm.expectRevert(GroupVault.ZeroAddress.selector);
+        raw.initialise(address(0), treasury, admin, keeper, endDate, none);
+    }
+
+    function test_Vault_AddApproverRejectsDuplicate() public {
+        // admin is auto-added as approver in setUp's vault; re-adding must revert.
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.AlreadyVoted.selector);
+        vault.addApprover(admin);
+    }
+
+    function test_Vault_AddApproverRevertsAfterClose() public {
+        vm.warp(endDate);
+        vm.prank(admin);
+        vault.close();
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.PoolClosed.selector);
+        vault.addApprover(makeAddr("late-approver"));
+    }
+
+    function test_Vault_ApproverCountReflectsAdditions() public {
+        // setUp seeds admin + bob = 2.
+        uint256 before = vault.approverCount();
+        vm.prank(admin);
+        vault.addApprover(makeAddr("third"));
+        assertEq(vault.approverCount(), before + 1, "approverCount did not advance");
     }
 
     /*//////////////////////////////////////////////////////////
@@ -843,9 +1106,109 @@ contract GroupVaultTest is Test {
         uint256 paidOut = usdc.balanceOf(merchant);
         uint256 fees = vault.accruedFees();
         uint256 stranded = usdc.balanceOf(address(vault)) - fees;
-
         assertEq(paidOut + fees + refunded + stranded, total, "money conservation broken");
         assertLt(stranded, 3, "stranded exceeds rounding dust");
+    }
+
+    /* ── branch-sweep: reachable revert + view guards ─────────────────────── */
+    //
+    // KNOWN UNCOVERED BRANCHES (deliberate, do not "fix" with a contorted test):
+    //   line 427  approveExtension: proposed > originalEndDate + HARD_CEILING
+    //             UNREACHABLE. MAX_EXTENSIONS(2) * EXTENSION_LENGTH(30d) = 60d,
+    //             strictly < HARD_CEILING(90d), so the ceiling can never bind.
+    //             Retained as defence-in-depth if the constants ever change.
+    //   line 242  addApprover: msg.sender != admin — COVERED by
+    //             test_AddApprover_OnlyAdmin; lcov mis-credits the branch counter.
+    //   line 562  _withdrawClaimable: amount == 0 — COVERED by
+    //             test_Blocklist_WithdrawClaimableWithNothingReverts; same
+    //             lcov branch mis-credit.
+
+    function test_Vault_InitialiseRejectsPastEndDate() public {
+        address[] memory none = new address[](0);
+        GroupVault raw = GroupVault(Clones.clone(address(impl)));
+        vm.expectRevert(GroupVault.TooEarlyToClose.selector);
+        raw.initialise(address(usdc), treasury, admin, keeper, block.timestamp, none);
+    }
+
+    function test_Vault_AddApproverRejectsZeroAddress() public {
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.ZeroAddress.selector);
+        vault.addApprover(address(0));
+    }
+
+    function test_Vault_DepositWithAuthRejectsZeroValue() public {
+        vm.prank(stranger);
+        vm.expectRevert(GroupVault.ZeroAmount.selector);
+        vault.depositWithAuthorization(alice, 0, 0, block.timestamp + 1 hours, keccak256("z"), 0, bytes32(0), bytes32(0));
+    }
+
+    function test_Vault_SpendRejectsZeroPayee() public {
+        _deposit(alice, usd(100));
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.ZeroAddress.selector);
+        vault.spend(address(0), usd(10), bytes32(0));
+    }
+
+    function test_Vault_SpendRejectsZeroAmount() public {
+        _deposit(alice, usd(100));
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.ZeroAmount.selector);
+        vault.spend(merchant, 0, bytes32(0));
+    }
+
+    function test_Vault_PushRefundBeforeCloseReverts() public {
+        _deposit(alice, usd(100));
+        vm.prank(admin);
+        vm.expectRevert(GroupVault.PoolNotClosed.selector);
+        vault.pushRefund(alice);
+    }
+
+    function test_Vault_WithdrawClaimableToRejectsZeroRecipient() public {
+        vm.prank(alice);
+        vm.expectRevert(GroupVault.ZeroAddress.selector);
+        vault.withdrawClaimableTo(address(0));
+    }
+
+    function test_Vault_ClaimRefundOnEmptyClosedPoolReverts() public {
+        // A pool that closes having never taken a deposit: totalContributed == 0.
+        vm.warp(endDate);
+        vm.prank(admin);
+        vault.close();
+        vm.prank(alice);
+        vm.expectRevert(GroupVault.NoContributions.selector);
+        vault.claimRefund();
+    }
+
+    function test_Vault_SweepDustBeforeCloseReverts() public {
+        vm.expectRevert(GroupVault.PoolNotClosed.selector);
+        vault.sweepDust();
+    }
+
+    function test_Vault_SweepDustWithNothingReverts() public {
+        // Close an empty pool, then sweep: nothing to sweep, must revert.
+        vm.warp(endDate);
+        vm.prank(admin);
+        vault.close();
+        vm.expectRevert(GroupVault.NothingToClaim.selector);
+        vault.sweepDust();
+    }
+
+    function test_Vault_ViewGuardsBeforeClose() public {
+        // The !closed / totalContributed==0 early-return sides of the views.
+        _deposit(alice, usd(100));
+        // Open pool: refundableOf returns 0 (not closed), outstandingRefunds 0.
+        assertEq(vault.refundableOf(alice), 0, "refundableOf must be 0 before close");
+        assertEq(vault.outstandingRefunds(), 0, "outstandingRefunds must be 0 before close");
+    }
+
+    function test_Vault_ViewsOnClosedEmptyPool() public {
+        // Closed with zero contributions: the totalContributed == 0 operand of
+        // the view early-returns. Both must read 0, not divide by zero.
+        vm.warp(endDate);
+        vm.prank(admin);
+        vault.close();
+        assertEq(vault.outstandingRefunds(), 0, "outstandingRefunds on empty closed pool");
+        assertEq(vault.refundableOf(alice), 0, "refundableOf on empty closed pool");
     }
 }
 

@@ -5,6 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
+import {IWeselfVaultFactory} from "./interfaces/IWeselfVaultFactory.sol";
 
 /**
  * PARTE — GroupVault
@@ -13,9 +14,11 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
  *
  * WHAT WESELF CAN DO:   nothing. No admin withdraw, no upgrade path, no
  *                       owner-settable recipient. Weself pulls fees only.
- * WHAT THE ADMIN DOES:  directs spending OUT to payees, confirms the trip
- *                       ended. Can never allocate funds TO a person and can
- *                       never change a refund destination.
+ * WHAT THE ADMIN DOES:  directs spending OUT to payees (any address, incl.
+ *                       their own — this is how a departing member is paid
+ *                       their owed share), confirms the trip ended. Can never
+ *                       change a refund destination, and can take nothing once
+ *                       the pool is closed.
  * EVERY DEPOSITOR GETS: a pro-rata claim on unspent funds, returned to the
  *                       address it came from, claimable no later than 90 days
  *                       past the original end date, unconditionally.
@@ -464,11 +467,15 @@ contract GroupVault is ReentrancyGuard {
 
     /**
      * @notice Withdraw a claimable balance to an ALTERNATE recipient.
-     * @dev    The Arc escape hatch. A blocklisted address can still SEND a
-     *         transaction — it just cannot RECEIVE value. Without this, an
-     *         address blocklisted after depositing is permanently separated
-     *         from its own money, because the transfer leg would revert
-     *         forever.
+     * @dev    The escape hatch for a FAILED PUSH — a transfer that reverted for
+     *         a reason OTHER than an Arc blocklist (e.g. a contract recipient
+     *         that rejected it), or an owner who simply wants the funds at a
+     *         second address. It does NOT rescue a blocklisted address: on Arc
+     *         a blocklisted address cannot originate any transaction at all
+     *         (gas is USDC, so paying it is itself a transfer from a blocked
+     *         origin), so it cannot call this. A blocklisted owner's claim
+     *         waits in the vault until the block is lifted; nobody, including
+     *         Weself, can move it in the meantime.
      *
      *         Only the balance owner can call it, so it is not a redirection
      *         vector — nobody else can point someone's refund elsewhere.
@@ -664,7 +671,35 @@ contract GroupVault is ReentrancyGuard {
                           VAULT FACTORY
 //////////////////////////////////////////////////////////////*/
 
-contract GroupVaultFactory {
+/*
+ * PARTE — GroupVaultFactory v2
+ *
+ * v1 (0x02e76aFE...) is SQUATTABLE and permanently so: it salted on groupId
+ * alone with a caller-supplied admin, so anyone could front-run createVault,
+ * become admin of the address a group was about to fund, and drain deposits via
+ * spend(). The implementation is locked (initialised = true) and v1 has no
+ * owner, so v1 cannot be patched. This is its replacement. v1 must be abandoned,
+ * not migrated.
+ *
+ * THE FIX — the owner is in the salt (matches SafemiFactory v2 and the spine's
+ * ReferenceVaultFactory v3, so PolicyExecutor treats all three identically):
+ *
+ *   groupId = keccak256(abi.encode(weselfId, groupSeq))     — derived on-chain
+ *   id      = idFor(groupId, admin) = keccak256(abi.encode(groupId, admin))
+ *
+ * A squatter binding a groupId with themselves as admin lands at a DIFFERENT id
+ * that harms nobody; the real admin binds and deploys their own freely. Terms
+ * (endDate, approvers) are recorded at bind time because ensureVault(id) takes
+ * only id per IWeselfVaultFactory.
+ *
+ * isSoleOwner ALWAYS returns false: a group pool is multi-party by definition,
+ * so no PolicyExecutor standing rule may ever fund one. This is stricter than
+ * the interface's "false once a second member joins" and conforms.
+ *
+ * Errors avoid ZeroAddress: PullPayment in @weself/core owns that name, and a
+ * collision only surfaces at inherit time.
+ */
+contract GroupVaultFactory is IWeselfVaultFactory {
     using Clones for address;
 
     address public immutable implementation;
@@ -675,17 +710,34 @@ contract GroupVaultFactory {
     ///      fund access of any kind.
     address public immutable keeper;
 
+    /// @dev The terms recorded at bind, read by ensureVault. admin != 0 doubles
+    ///      as the "is this id bound?" flag — GroupVault.initialise rejects a
+    ///      zero admin, so a bound id always has a non-zero one.
+    struct Binding {
+        address admin;
+        uint256 endDate;
+        address[] approvers;
+    }
+
+    mapping(bytes32 => Binding) private _bindingOf;
+
+    /// @dev Per-creator monotonic counter. On-chain so groupIds are squat-proof
+    ///      and reconstructible after a full DB wipe.
+    mapping(bytes32 => uint256) public groupSeqOf;
+
     mapping(bytes32 => address) public vaultOf;
     address[] public allVaults;
 
-    event VaultCreated(bytes32 indexed groupId, address indexed vault, address indexed admin);
+    event Bound(bytes32 indexed id, bytes32 indexed groupId, address indexed admin);
+    event VaultCreated(bytes32 indexed id, address indexed vault, address indexed admin);
 
     error VaultExists();
-    error ZeroAddress();
+    error ZeroOwner();
+    error NotBound();
 
     constructor(address _implementation, address _usdc, address _treasury, address _keeper) {
         if (_implementation == address(0) || _usdc == address(0) || _treasury == address(0)) {
-            revert ZeroAddress();
+            revert ZeroOwner();
         }
         implementation = _implementation;
         usdc = _usdc;
@@ -693,31 +745,88 @@ contract GroupVaultFactory {
         keeper = _keeper;
     }
 
-    /**
-     * @notice Deploy a group's vault at a deterministic address.
-     * @dev    Arc predeploys the Arachnid CREATE2 factory, so predictVault()
-     *         returns the address BEFORE deployment — show it in the UI so a
-     *         group can share their pool address before anyone pays gas.
-     */
-    function createVault(
-        bytes32 groupId,
+    /* IDENTITY --------------------------------------------------------------- */
+
+    /// @notice Derive a groupId from a creator's weself_id hash and a sequence.
+    /// @dev    abi.encode, never encodePacked — must match @weself/core and the
+    ///         spine. Pure: the same inputs always give the same groupId, so an
+    ///         id is reconstructible off-chain after a DB wipe.
+    function computeGroupId(bytes32 weselfId, uint256 groupSeq) public pure returns (bytes32) {
+        return keccak256(abi.encode(weselfId, groupSeq));
+    }
+
+    /// @notice The layer-2 id: the CREATE2 salt AND the key PolicyExecutor
+    ///         freezes at registration. Owner in the salt is the squat fix.
+    function idFor(bytes32 groupId, address admin) public pure returns (bytes32) {
+        return keccak256(abi.encode(groupId, admin));
+    }
+
+    /* BIND ------------------------------------------------------------------- */
+
+    /// @notice Allocate the next groupId for a creator and bind its terms.
+    /// @dev    Returns both the groupId and the id. The caller (Parte's relayer
+    ///         or the admin) supplies the admin explicitly so a relayer can bind
+    ///         on the admin's behalf without being the admin — Parte submits the
+    ///         transaction, the user is recorded as admin.
+    function bindNextGroup(
+        bytes32 weselfId,
         address admin,
         uint256 endDate,
         address[] calldata approvers
-    ) external returns (address vault) {
-        if (vaultOf[groupId] != address(0)) revert VaultExists();
+    ) external returns (bytes32 groupId, bytes32 id) {
+        if (admin == address(0)) revert ZeroOwner();
 
-        vault = implementation.cloneDeterministic(groupId);
-        GroupVault(vault).initialise(usdc, treasury, admin, keeper, endDate, approvers);
+        uint256 seq = groupSeqOf[weselfId]++;
+        groupId = computeGroupId(weselfId, seq);
+        id = idFor(groupId, admin);
 
-        vaultOf[groupId] = vault;
-        allVaults.push(vault);
+        _bindingOf[id] = Binding({admin: admin, endDate: endDate, approvers: approvers});
 
-        emit VaultCreated(groupId, vault, admin);
+        emit Bound(id, groupId, admin);
     }
 
-    function predictVault(bytes32 groupId) external view returns (address) {
-        return implementation.predictDeterministicAddress(groupId, address(this));
+    /* DEPLOY ----------------------------------------------------------------- */
+
+    /// @notice Return the existing vault, or deploy it. Idempotent.
+    /// @dev    Reverts NotBound for an unbound id — deploying then would create
+    ///         an ownerless vault at a deterministic address, and initialise is
+    ///         one-shot, so it would be permanently unrecoverable.
+    function ensureVault(bytes32 id) external returns (address vault) {
+        Binding storage b = _bindingOf[id];
+        if (b.admin == address(0)) revert NotBound();
+
+        vault = implementation.predictDeterministicAddress(id, address(this));
+        if (vault.code.length == 0) {
+            implementation.cloneDeterministic(id);
+            GroupVault(vault).initialise(usdc, treasury, b.admin, keeper, b.endDate, b.approvers);
+            vaultOf[id] = vault;
+            allVaults.push(vault);
+            emit VaultCreated(id, vault, b.admin);
+        }
+    }
+
+    /* VIEWS (IWeselfVaultFactory) ------------------------------------------- */
+
+    /// @notice Deterministic address for an id, deployed or not. Never reverts.
+    function predictVault(bytes32 id) public view returns (address) {
+        return implementation.predictDeterministicAddress(id, address(this));
+    }
+
+    /// @notice Off-chain consumers only. Code-length, not a mapping, so a
+    ///         bound-but-undeployed id correctly reads false.
+    function isDeployed(bytes32 id) external view returns (bool) {
+        return predictVault(id).code.length > 0;
+    }
+
+    /// @notice ALWAYS false. A group pool is multi-party — no standing rule may
+    ///         ever fund it. Stricter than the interface requires; conforms.
+    function isSoleOwner(bytes32, address) external pure returns (bool) {
+        return false;
+    }
+
+    /// @notice The recorded admin for an id, or address(0) if unbound.
+    function adminOf(bytes32 id) external view returns (address) {
+        return _bindingOf[id].admin;
     }
 
     function vaultCount() external view returns (uint256) {

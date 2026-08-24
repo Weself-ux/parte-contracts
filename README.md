@@ -1,66 +1,60 @@
-## Foundry
+# parte-contracts
 
-**Foundry is a blazing fast, portable and modular toolkit for Ethereum application development written in Rust.**
+Smart contracts for **Parte** — the payments product in the Weself ecosystem on
+Arc (Circle's L1). Move money between people and to the people they owe: group
+splitting, cross-border payments, bill pay, merchant checkout, and single-user
+spending. USDC-only, non-custodial, deployed as CREATE2 clones.
 
-Foundry consists of:
+> **Testnet only.** Everything here runs on Arc Testnet (chain 5042002). Nothing
+> is on mainnet. Do not use with real funds.
 
-- **Forge**: Ethereum testing framework (like Truffle, Hardhat and DappTools).
-- **Cast**: Swiss army knife for interacting with EVM smart contracts, sending transactions and getting chain data.
-- **Anvil**: Local Ethereum node, akin to Ganache, Hardhat Network.
-- **Chisel**: Fast, utilitarian, and verbose solidity REPL.
+## Contracts
 
-## Documentation
+**GroupVault** — a shared pool many people fund together. An admin directs
+spending out to payees; unspent funds return pro-rata to each contributor's
+origin address on close. Immutable, non-custodial, no admin withdrawal path.
+Multi-party by definition: a standing rule can never fund one.
 
-https://book.getfoundry.sh/
+**PersonalVault** — a single user's own spending balance. The hub for bill pay,
+merchant payment, solo marketplace orders, sending money to a person, and
+spend-and-save. Method-based fees: `spend()` to an external payee charges 25 bps;
+`withdrawFlex()` (cashing out to your own wallet, or moving to your own savings)
+is free. Sole-owned, so the user's own automated rules may route into it.
 
-## Usage
+Each vault ships with a factory using the ecosystem `bind` / `idFor` pattern:
+the owner is embedded in the CREATE2 salt (`keccak256(abi.encode(id, owner))`),
+so an address can only ever be deployed by its real owner — front-running the
+address a group or user was given is impossible.
 
-### Build
+## Live deployments (Arc Testnet, chain 5042002)
 
-```shell
-$ forge build
-```
+| Contract | Address | Block |
+| --- | --- | --- |
+| GroupVault impl v2 | `0x05f839c529Ac7FdD76192D5f1E0B690aBE25716E` | 58374151 |
+| GroupVaultFactory v2 | `0x1D1945CDaC2F72a1E4a70258729dBE8FEf904674` | 58374151 |
+| PersonalVault impl | `0xb4143E2adc178D22fd50961969D852Ec34C1C305` | 58432320 |
+| PersonalVaultFactory | `0x0b9F3b19B7993311C6dE1f71831998DcF7d5588b` | 58432320 |
 
-### Test
+USDC (Arc ERC-20): `0x3600000000000000000000000000000000000000` (6 decimals).
 
-```shell
-$ forge test
-```
+## Build & test
+forge build
+forge test
+forge coverage
 
-### Format
 
-```shell
-$ forge fmt
-```
+## Coverage notes
 
-### Gas Snapshots
+`GroupVault.sol` carries three deliberately uncovered branches, documented in
+`test/GroupVault.t.sol`:
 
-```shell
-$ forge snapshot
-```
+- `HARD_CEILING` check in `approveExtension` — mathematically unreachable
+  (`2 × 30d` extensions `< 90d` ceiling), retained as defence-in-depth.
+- Two revert branches (`addApprover` admin check, `_withdrawClaimable` empty
+  check) are behaviorally covered by tests but mis-credited by the coverage tool.
 
-### Anvil
+`PersonalVault.sol` is fully covered.
 
-```shell
-$ anvil
-```
+## License
 
-### Deploy
-
-```shell
-$ forge script script/Counter.s.sol:CounterScript --rpc-url <your_rpc_url> --private-key <your_private_key>
-```
-
-### Cast
-
-```shell
-$ cast <subcommand>
-```
-
-### Help
-
-```shell
-$ forge --help
-$ anvil --help
-$ cast --help
-```
+MIT — see [LICENSE](./LICENSE).

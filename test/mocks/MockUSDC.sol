@@ -31,6 +31,10 @@ contract MockUSDC {
 
     /// @dev Simulates Arc's runtime blocklist.
     mapping(address => bool) public blocked;
+    /// @dev OFF by default. When on, _transfer credits 1 unit less than debited,
+    ///      modelling a fee-on-transfer token so GroupVault's balance-delta check
+    ///      trips DepositMismatch. Only the two fee-on-transfer tests set it.
+    bool public skimOn;
 
     /// @dev EIP-3009 nonce tracking.
     mapping(address => mapping(bytes32 => bool)) public authorizationState;
@@ -79,6 +83,11 @@ contract MockUSDC {
         blocked[account] = isBlocked;
     }
 
+    /// @notice Turn the fee-on-transfer skim on or off. Default off.
+    function setSkim(bool on) external {
+        skimOn = on;
+    }
+
     /*//////////////////////////////////////////////////////////
                               ERC-20
     //////////////////////////////////////////////////////////*/
@@ -105,16 +114,28 @@ contract MockUSDC {
     }
 
     function _transfer(address from, address to, uint256 amount) private {
-        // This is the Arc behaviour under test: reverts on EITHER side.
+        // Models the RECEIVE-side revert only: a transfer TO or FROM a blocked
+        // address reverts. This is real and load-bearing (isolation tests).
+        //
+        // LIMITATION — this mock CANNOT model Arc's origin-blocking. On Arc a
+        // blocked address cannot originate ANY transaction: gas is USDC, so
+        // paying gas is itself a transfer from a blocked origin, rejected at
+        // gas estimation before the call runs. A Foundry prank has no gas, so
+        // vm.prank(blockedAddr) will always "work" here. NEVER write a test
+        // that pranks a blocked address as msg.sender to imply it sent a
+        // transaction — that scenario is impossible on live Arc. A blocked
+        // address's only real recovery is: stay claimable until unblocked,
+        // then withdraw (see test_Blocklist_ClaimableWithdrawableOnceUnblocked).
         if (blocked[from]) revert Blocklisted(from);
         if (blocked[to]) revert Blocklisted(to);
 
         if (balanceOf[from] < amount) revert InsufficientBalance();
+        uint256 credited = skimOn ? amount - 1 : amount;
         unchecked {
             balanceOf[from] -= amount;
-            balanceOf[to] += amount;
+            balanceOf[to] += credited;
         }
-        emit Transfer(from, to, amount);
+        emit Transfer(from, to, credited);
     }
 
     /*//////////////////////////////////////////////////////////

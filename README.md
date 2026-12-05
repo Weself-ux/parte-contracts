@@ -34,6 +34,8 @@ address a group or user was given is impossible.
 | GroupVaultFactory v2 | `0x1D1945CDaC2F72a1E4a70258729dBE8FEf904674` | 58374151 |
 | PersonalVault impl v2 | `0x1570f2f8DEcf4E610d8F3A4C3b1Ca1B9565e08ad` | Locked impl + `_syncFlex` |
 | PersonalVaultFactory v2 | `0xeb835aB92C27ebb141BAd371306f80EbfD89C7b6` | Allowlisted on `PolicyExecutor` v1.1 |
+| ClaimReceiver impl | `0x987c0ac5A80e0B21c80dA4ecFAc0cC62265eedEC` | Locked impl + `PullPayment` isolation |
+| ClaimReceiverFactory | `0xdC471109b629372Fe9A345d6AbcD73af8F1D9C71` | Per-claim CREATE2 receive addresses |
 
 USDC (Arc ERC-20): `0x3600000000000000000000000000000000000000` (6 decimals).
 

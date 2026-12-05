@@ -8,7 +8,7 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {IWeselfVaultFactory} from "./interfaces/IWeselfVaultFactory.sol";
 
 /*
- * PARTE - PersonalVault
+ * PARTE - PersonalVault (v2)
  *
  * The single-user spending hub. Every solo money-out feature routes through
  * this one contract: bill pay, merchant payment, paying a Jubile order solo,
@@ -24,17 +24,26 @@ import {IWeselfVaultFactory} from "./interfaces/IWeselfVaultFactory.sol";
  *
  * WHAT WESELF CAN DO:   nothing. No admin withdraw, no upgrade path, no
  *                       owner-settable recipient. Weself pulls fees only.
- * WHAT THE OWNER DOES:  deposits their own USDC, withdraws it to any address
- *                       for free (own wallet, or their own Safemi Flex vault -
- *                       the spend-and-save path is just a free withdrawal to
- *                       Flex), and spends it OUT to payees at 0.25%.
+ * WHAT THE OWNER DOES:  deposits their own USDC (or receives plain ERC-20
+ *                       inflows from PolicyExecutor rules or Jubile order
+ *                       refunds, auto-reconciled via _syncFlex), withdraws it
+ *                       to any address for free (own wallet, own Safemi Flex
+ *                       vault, or solo Jubile escrow), and spends it OUT to
+ *                       external payees at 0.25%.
  *
- * FEES (method-based, per the ecosystem ruling):
- *   spend(payee, ...)          0.25% - every external settlement (bill,
- *                              merchant, Jubile, person).
- *   withdrawFlex(amt, to)      FREE  - the owner moving their own money to
- *                              their own wallet OR their own Safemi Flex.
- *                              Cross-app internal moves are free.
+ * FEES (method-based, per the ecosystem ruling & Ruling C2):
+ *   spend(payee, ...)          0.25% - every external settlement (bill pay,
+ *                              external merchant, P2P send).
+ *   withdrawFlex(amt, to)      FREE  - 0% cross-app & own-money moves:
+ *                                (1) cash out to own wallet,
+ *                                (2) atomic spend-and-save into own Safemi Flex
+ *                                    (batched with spend() via Multicall3From
+ *                                    aggregate3; no PolicyExecutor pull from
+ *                                    PersonalVault),
+ *                                (3) solo Jubile escrow funding (batched with
+ *                                    JubileEscrowFactory.open() via
+ *                                    Multicall3From aggregate3, delivering
+ *                                    exact buyer_total with zero shortfall).
  *
  * No floats. Integer minor units only. Fee rounds DOWN (favours the user).
  */
@@ -61,6 +70,7 @@ contract PersonalVault is ReentrancyGuard {
 
     event Initialised(address indexed owner);
     event Deposited(address indexed owner, uint256 amount, bytes32 ref);
+    event FlexSynced(uint256 delta);
     event Withdrawn(address indexed owner, address indexed recipient, uint256 amount);
     event Spent(address indexed payee, uint256 gross, uint256 fee, bytes32 ref);
     event FeesWithdrawn(address indexed treasury, uint256 amount);
@@ -78,6 +88,12 @@ contract PersonalVault is ReentrancyGuard {
         _;
     }
 
+    /// @dev Locks the IMPLEMENTATION so it can never be initialised directly.
+    ///      Clones bypass the constructor, so they stay initialisable once.
+    constructor() {
+        initialised = true;
+    }
+
     /// @dev Clones cannot use constructors. Callable exactly once, by the
     ///      factory, immediately after cloneDeterministic.
     function initialise(address _usdc, address _treasury, address _owner) external {
@@ -92,13 +108,45 @@ contract PersonalVault is ReentrancyGuard {
         emit Initialised(_owner);
     }
 
+    /* INFLOW RECONCILIATION -------------------------------------------------- */
+
+    /// @notice Total spendable/withdrawable Flex balance including any
+    ///         unreconciled plain ERC-20 inflows (PolicyExecutor standing
+    ///         rules or Jubile escrow refunds). Strictly excludes accruedFees.
+    function availableFlex() external view returns (uint256) {
+        return flexBalance + _uncreditedInflow();
+    }
+
+    /// @notice Reconcile any plain ERC-20 inflows into flexBalance. Callable
+    ///         by anyone: pure accounting sync that never moves funds and never
+    ///         touches accruedFees.
+    function syncFlex() external nonReentrant returns (uint256 delta) {
+        delta = _syncFlex();
+    }
+
+    function _uncreditedInflow() internal view returns (uint256) {
+        uint256 bal = usdc.balanceOf(address(this));
+        uint256 accounted = flexBalance + accruedFees;
+        if (bal <= accounted) return 0;
+        return bal - accounted;
+    }
+
+    function _syncFlex() internal returns (uint256 delta) {
+        delta = _uncreditedInflow();
+        if (delta > 0) {
+            flexBalance += delta;
+            emit FlexSynced(delta);
+        }
+    }
+
     /* MONEY IN --------------------------------------------------------------- */
 
     /// @notice Deposit the owner's own USDC into the vault. Requires prior
-    ///         approve(). Only the owner funds their own vault - external money
-    ///         lands in the owner's UCW wallet first, then they deposit here.
+    ///         approve(). Reconciles any pending plain ERC-20 inflows first so
+    ///         the fee-on-transfer balance-delta check stays exact.
     function depositToFlex(uint256 amount, bytes32 ref) external onlyOwner nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        _syncFlex();
         uint256 balanceBefore = usdc.balanceOf(address(this));
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         // Reject a fee-on-transfer token that credits less than requested.
@@ -107,19 +155,24 @@ contract PersonalVault is ReentrancyGuard {
         emit Deposited(owner, amount, ref);
     }
 
-    /* MONEY OUT - FREE (own money to own destination) ----------------------- */
+    /* MONEY OUT - FREE (0% cross-app & own-money moves) --------------------- */
 
-    /// @notice Withdraw the owner's own funds to any address, FREE. This is
-    ///         both "cash out to my wallet" AND the spend-and-save path: to
-    ///         save into Safemi Flex, the owner withdraws to their own Flex
-    ///         vault address. A cross-app internal move is free by ruling.
-    /// @dev    recipient is explicit - the escape hatch for a recipient whose
-    ///         push would fail for a non-blocklist reason, and the mechanism by
-    ///         which the owner routes to Flex. Owner-only, so never a
-    ///         redirection vector.
+    /// @notice Withdraw the owner's own funds to any address, FREE (0%).
+    ///         Serves three paths under Ruling C2:
+    ///           1. Cash out to the owner's own wallet.
+    ///           2. Atomic spend-and-save into the owner's Safemi Flex vault,
+    ///              batched with spend() via Multicall3From.aggregate3 (no
+    ///              PolicyExecutor pull from PersonalVault).
+    ///           3. Solo Jubile escrow funding, batched with
+    ///              JubileEscrowFactory.open() via Multicall3From.aggregate3
+    ///              (0% cross-app, delivering exact buyer_total).
+    /// @dev    Reconciles any plain ERC-20 inflows (PolicyExecutor routing or
+    ///         Jubile order refunds) before checking flexBalance. Owner-only,
+    ///         so never a redirection vector.
     function withdrawFlex(uint256 amount, address recipient) external onlyOwner nonReentrant {
         if (recipient == address(0)) revert ZeroAddr();
         if (amount == 0) revert ZeroAmount();
+        _syncFlex();
         if (amount > flexBalance) revert InsufficientFlex(amount, flexBalance);
         flexBalance -= amount;
         usdc.safeTransfer(recipient, amount);
@@ -128,10 +181,12 @@ contract PersonalVault is ReentrancyGuard {
 
     /* MONEY OUT - 0.25% (external settlement) ------------------------------- */
 
-    /// @notice Spend to an external payee: a bill, a merchant, a Jubile order,
-    ///         a person. Charges 0.25% of gross. The payee receives
-    ///         gross - fee; the fee accrues to treasury.
-    /// @dev    grossAmount is debited from flexBalance in full. The backend
+    /// @notice Spend to an external payee: a bill, an external merchant, or a
+    ///         person. Charges 0.25% of gross. The payee receives gross - fee;
+    ///         the fee accrues to treasury. Solo Jubile checkout and Safemi
+    ///         spend-and-save use free withdrawFlex() instead (Ruling C2).
+    /// @dev    Reconciles any plain ERC-20 inflows before checking flexBalance.
+    ///         grossAmount is debited from flexBalance in full. The backend
     ///         computes the gross needed to net a target and passes it here -
     ///         the contract charges 25 bps on whatever gross it is given, same
     ///         as GroupVault. No on-chain gross-up.
@@ -142,6 +197,7 @@ contract PersonalVault is ReentrancyGuard {
     {
         if (payee == address(0)) revert ZeroAddr();
         if (grossAmount == 0) revert ZeroAmount();
+        _syncFlex();
         if (grossAmount > flexBalance) revert InsufficientFlex(grossAmount, flexBalance);
 
         // ROUNDS DOWN. Deliberate: favours the user over the treasury.
@@ -171,14 +227,15 @@ contract PersonalVault is ReentrancyGuard {
 }
 
 /*
- * PARTE - PersonalVaultFactory
+ * PARTE - PersonalVaultFactory (v2)
  *
  * Same bind/idFor pattern as GroupVaultFactory and SafemiFactory, so
  * PolicyExecutor treats all three identically. The ONE difference from
  * GroupVaultFactory: isSoleOwner returns the real owner match, not always
- * false - because a personal vault IS sole-owned, so a standing rule (e.g.
- * spend-and-save) MAY route into it. That is the whole point: the user's own
- * money moving under the user's own rule is allowed; a multi-party pool is not.
+ * false - because a personal vault IS sole-owned, so a user's own standing
+ * rules (e.g. Tiplyfi earnings or GroupVault refund routing) MAY route into
+ * it. (Spend-and-save goes OUT atomically via Multicall3From + withdrawFlex,
+ * not via PolicyExecutor pulling from PersonalVault.)
  *
  * salt = idFor(weselfId, owner) = keccak256(abi.encode(weselfId, owner)).
  * Owner in the salt is the squat fix. A stranger binding a weselfId with
@@ -222,9 +279,12 @@ contract PersonalVaultFactory is IWeselfVaultFactory {
     /// @notice Record the owner of a personal vault before any deploy. The
     ///         caller (Parte's relayer or the owner) supplies the owner, so a
     ///         relayer can bind on the owner's behalf without being the owner.
+    ///         Permissionless and idempotent: repeating the same (weselfId,
+    ///         owner) returns id immediately without re-emitting Bound.
     function bind(bytes32 weselfId, address owner) external returns (bytes32 id) {
         if (owner == address(0)) revert ZeroOwner();
         id = idFor(weselfId, owner);
+        if (_ownerOf[id] != address(0)) return id;
         _ownerOf[id] = owner;
         emit Bound(id, owner);
     }

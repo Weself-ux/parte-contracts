@@ -33,7 +33,7 @@ contract DeployPersonal is Script {
         vm.stopBroadcast();
 
         console2.log("");
-        console2.log("=== PARTE PERSONAL VAULT DEPLOYMENT ===");
+        console2.log("=== PARTE PERSONAL VAULT v2 DEPLOYMENT ===");
         console2.log("Implementation :", address(implementation));
         console2.log("Factory        :", address(factory));
         console2.log("USDC           :", ARC_USDC);

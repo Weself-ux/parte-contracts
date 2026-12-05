@@ -32,8 +32,8 @@ address a group or user was given is impossible.
 | --- | --- | --- |
 | GroupVault impl v2 | `0x05f839c529Ac7FdD76192D5f1E0B690aBE25716E` | 58374151 |
 | GroupVaultFactory v2 | `0x1D1945CDaC2F72a1E4a70258729dBE8FEf904674` | 58374151 |
-| PersonalVault impl | `0xb4143E2adc178D22fd50961969D852Ec34C1C305` | 58432320 |
-| PersonalVaultFactory | `0x0b9F3b19B7993311C6dE1f71831998DcF7d5588b` | 58432320 |
+| PersonalVault impl v2 | `0x1570f2f8DEcf4E610d8F3A4C3b1Ca1B9565e08ad` | Locked impl + `_syncFlex` |
+| PersonalVaultFactory v2 | `0xeb835aB92C27ebb141BAd371306f80EbfD89C7b6` | Allowlisted on `PolicyExecutor` v1.1 |
 
 USDC (Arc ERC-20): `0x3600000000000000000000000000000000000000` (6 decimals).
 
